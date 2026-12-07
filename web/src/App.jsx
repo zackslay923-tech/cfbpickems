@@ -50,6 +50,7 @@ import TeamLogo from "./components/TeamLogo";
 import Scorebug from "./components/Scorebug"; // SCOREBUG import
 import useScoreboard from "./lib/useScoreboard";
 import BulkImportPicksPreview from "./components/BulkImportPicksPreview";
+import CfpBracketPage from "./components/CfpBracket";
 import { db, storage, googleLogin, logout, onAuth, enablePushNotifications } from "./firebase";
 
 import { onSnapshot, collection, doc, documentId, getDoc, getDocs, setDoc, addDoc, updateDoc, deleteDoc, serverTimestamp, Timestamp, writeBatch, query, where, orderBy, runTransaction, arrayUnion, arrayRemove } from "firebase/firestore";
@@ -186,6 +187,12 @@ const PAGE_TABS = [
 ];
 function Header({ user, isAdmin, setPage }) {
   const isMobile = useIsMobile();
+  // The Bracket tab appears once an admin has opened the CFP bracket (admins
+  // always see it, so they have somewhere to open it from).
+  const [hasBracket, setHasBracket] = useState(false);
+  useEffect(() => onSnapshot(doc(db, "config", "cfpBracket"), (s) => setHasBracket(s.exists()), () => {}), []);
+  const showBracketLink = hasBracket || isAdmin;
+  const pageTabs = showBracketLink ? [...PAGE_TABS, { key: "bracket", path: "/bracket", label: "Bracket", icon: "🏈" }] : PAGE_TABS;
   const [chatOpen, setChatOpen] = useState(false);
   const onIOS = isIOSDevice();
   const onAndroid = isAndroidDevice();
@@ -344,6 +351,7 @@ function Header({ user, isAdmin, setPage }) {
           <a href="#" style={linkStyle} onClick={(e)=>{e.preventDefault(); history.pushState(null, "", "/leader"); setPage("leader");}}>Leaderboard</a>
           <a href="#" style={linkStyle} onClick={(e)=>{e.preventDefault(); history.pushState(null, "", "/myseason"); setPage("myseason");}}>My Season</a>
           <a href="#" style={linkStyle} onClick={(e)=>{e.preventDefault(); history.pushState(null, "", "/overall"); setPage("overall");}}>Overall</a>
+          {showBracketLink && <a href="#" style={linkStyle} onClick={(e)=>{e.preventDefault(); history.pushState(null, "", "/bracket"); setPage("bracket");}}>Bracket</a>}
         </>
       )}
       {iconOnly && (
@@ -427,7 +435,7 @@ function Header({ user, isAdmin, setPage }) {
           borderTop: "1px solid #1f2a44",
         }}
       >
-        {PAGE_TABS.map(t => {
+        {pageTabs.map(t => {
           const active = activePageKey === t.key;
           return (
             <a
@@ -712,6 +720,16 @@ function AdminActionRow({ label, description, divider = true, children }) {
 // Display only - stored picks and game docs keep the real team name.
 const isMiamiFL = (name) => /^miami( hurricanes| \(fl\)| fl| florida)?$/i.test(String(name || "").trim());
 const MIAMI_FL_JOKE_NAME = "University of Coral Gables";
+
+// Bowl season is stored as its own pool "week" so picks, standings and
+// payments work unchanged. Mirrored in functions/index.js.
+const BOWL_WEEK = 16;
+const isBowlWeek = (year, week) => Number(year) >= 2026 && Number(week) === BOWL_WEEK;
+const weekName = (year, week) => isBowlWeek(year, week) ? "Bowl Games" : `Week ${week}`;
+const shortBowlName = (name) => String(name || "")
+  .replace(/^College Football Playoff /, "CFP ")
+  .replace(/ Presented by .*$/i, "")
+  .replace(/ at the /, " · ");
 
 // Renders "#7 Team" if rank is 1..25, else just "Team"
 function teamLabel(name, rank) {
@@ -1605,8 +1623,54 @@ const awayName = away?.team?.location || away?.team?.displayName || away?.team?.
   return out;
 }
 
+// ESPN is the only source with bowl names. Games whose teams aren't set yet
+// (later playoff rounds) are skipped. Re-importing keeps each existing game's
+// include/exclude choice.
+async function importBowls({ year, week }) {
+  const url = `https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?year=${year}&week=1&seasontype=3&groups=80&limit=300`;
+  const res = await fetchJson(url);
+  if (!res.ok || !Array.isArray(res.data?.events)) throw new Error("Couldn't load the bowl schedule from ESPN.");
+
+  const existingSnap = await getDocs(query(collection(db, "games"), where("year","==",year), where("week","==",week)));
+  const existing = new Set(existingSnap.docs.map(d => d.id));
+  const dayFmt = new Intl.DateTimeFormat("en-CA", { timeZone:"America/New_York", year:"numeric", month:"2-digit", day:"2-digit" });
+  const perDay = new Map();
+  const keepIds = new Set();
+  const batch = writeBatch(db);
+  let order = 0, skippedTbd = 0;
+
+  for (const ev of [...res.data.events].sort((a, b) => Date.parse(a.date) - Date.parse(b.date))) {
+    const comp = ev.competitions?.[0];
+    const home = comp?.competitors?.find(c => c.homeAway === "home");
+    const away = comp?.competitors?.find(c => c.homeAway === "away");
+    const homeName = home?.team?.location || "", awayName = away?.team?.location || "";
+    if (!homeName || !awayName || /^tbd$/i.test(homeName) || /^tbd$/i.test(awayName)) { skippedTbd++; continue; }
+
+    const rankOf = (c) => { const r = getRankFromCompetitor(c); return r && r <= 25 ? r : null; };
+    const id = `${year}_W${week}_${awayName}_at_${homeName}`.replace(/[^\w\-@.]+/g, "_");
+    const dayKey = dayFmt.format(new Date(ev.date));
+    perDay.set(dayKey, (perDay.get(dayKey) || 0) + 1);
+    keepIds.add(id);
+    batch.set(doc(db, "games", id), {
+      id, year, week,
+      away: awayName, home: homeName,
+      awayAbbr: away.team.abbreviation || null, homeAbbr: home.team.abbreviation || null,
+      awayRank: rankOf(away), homeRank: rankOf(home),
+      startTimeStr: ev.date,
+      bowlName: comp.notes?.[0]?.headline || null,
+      order: ++order, orderDay: perDay.get(dayKey),
+      ...(existing.has(id) ? {} : { included: true }),
+    }, { merge: true });
+  }
+  if (!keepIds.size) throw new Error("ESPN has no bowl matchups set yet.");
+  existingSnap.forEach(d => { if (!keepIds.has(d.id)) batch.delete(d.ref); });
+  await batch.commit();
+  return { bowls: true, writtenTotal: keepIds.size, skippedTbd };
+}
+
 async function importWeek({ year, week }) {
-  const debug = { sourceTried: [], cfbdGames: 0, fbsTeamNames: 0, espnDirect: 0, espnProxy: 0, includedFbs: 0, writtenTotal: 0 };
+  if (isBowlWeek(year, week)) return importBowls({ year, week });
+  const debug ={ sourceTried: [], cfbdGames: 0, fbsTeamNames: 0, espnDirect: 0, espnProxy: 0, includedFbs: 0, writtenTotal: 0 };
   const batch = writeBatch(db);
   const keepIds = new Set();
 
@@ -1752,6 +1816,42 @@ function teamLabelNoMascot(name, rank) { if (String(rank) === "99" || Number(ran
   return (rank ? `#${rank} ` : "") + base;
 }
 // ---- end helpers ----
+// Bowl pick'em and the CFP bracket are two separate $5 contests. While both
+// are on offer, the first page asks which ones the player is entering.
+const readContestChoice = (year) => {
+  try { const [y, c] = String(localStorage.getItem("contestChoice") || "").split(":"); return Number(y) === Number(year) ? c : ""; } catch { return ""; }
+};
+function ContestChooser({ bowlsClosed, bowlDeadline, bracketDeadline, onChoose }) {
+  const option = (key, icon, title, price, detail) => (
+    <button
+      type="button"
+      onClick={() => onChoose(key)}
+      style={{ display:"flex", alignItems:"center", gap:12, width:"100%", height:"auto", textAlign:"left", background:"#0e1524", color:"#eef2ff", border:"1px solid #2a3655", borderRadius:14, padding:"14px", marginTop:10, cursor:"pointer" }}
+    >
+      <span aria-hidden="true" style={{ fontSize:26, flexShrink:0 }}>{icon}</span>
+      <span style={{ flex:1, minWidth:0 }}>
+        <span style={{ display:"block", fontWeight:800, fontSize:16 }}>{title}</span>
+        <span style={{ display:"block", color:"#9aa4c7", fontSize:12.5, lineHeight:1.45, marginTop:2 }}>{detail}</span>
+      </span>
+      <span style={{ fontWeight:800, fontSize:18, color:"#f0b429", flexShrink:0 }}>{price}</span>
+    </button>
+  );
+  return (
+    <Card style={{ background:"#121a2b" }}>
+      <div style={{ textAlign:"center" }}>
+        <div style={{ fontWeight:800, fontSize:26 }}>Welcome to Bowl Season!</div>
+        <div style={{ marginTop:10, fontSize:14, lineHeight:1.5 }}>
+          What do you want to play? These are <strong>two separate contests</strong>.
+          Each is its <strong>own $5 buy-in</strong> with its own pot.
+        </div>
+      </div>
+      {option("bowls", "🏈", "Bowl Pick'em", "$5", bowlsClosed ? "Submissions are closed. View or edit an entry you already have." : `Pick the bowl winners. Due ${bowlDeadline}.`)}
+      {option("cfp", "🏆", "CFP Bracket", "$5", `Fill out the 12-team playoff bracket. Due ${bracketDeadline}.`)}
+      {!bowlsClosed && option("both", "💰", "Both", "$10", "$5 for the Bowl Pick'em plus $5 for the CFP Bracket.")}
+    </Card>
+  );
+}
+
 function PicksPage({ user, isAdmin, setPage }) {
   // --- Subscribe to live week (config/live) and mirror into local state ---
 
@@ -1959,6 +2059,9 @@ const [form, setForm] = useState({ firstName:"", lastName:"", email:"", phone:""
   const [errors, setErrors] = useState({});
   const [touchedSubmit, setTouchedSubmit] = useState(false);
   const [showRules, setShowRules] = useState(false);
+  const [bracketCfg, setBracketCfg] = useState(undefined);
+  useEffect(() => onSnapshot(doc(db, "config", "cfpBracket"), (s) => setBracketCfg(s.exists() ? s.data() : null), () => setBracketCfg(null)), []);
+  const [chosenContest, setChosenContest] = useState(null);
   const isPhone = useIsMobile();
   // The phone top bar's 📜 (in Header, on every page) opens this modal -
   // directly when already on Picks, via a one-shot flag after navigating
@@ -2042,7 +2145,7 @@ useEffect(() => {
     const withoutGameday = groups
       .map(grp => ({ ...grp, items: grp.items.filter(g => g.id !== gameday.id) }))
       .filter(grp => grp.items.length > 0);
-    return [...withoutGameday, { key: gdGroup.key + "__gameday", header: "College GameDay", items: [gameday] }];
+    return [...withoutGameday, { key: gdGroup.key + "__gameday", header: isBowlWeek(gameday.year, gameday.week) ? "Tiebreaker Game" : "College GameDay", items: [gameday] }];
   }, [displayGames, gameday]);
   // Earliest included kickoff (for deadline label on Picks)
   const earliestGame = useMemo(() => {
@@ -2351,7 +2454,7 @@ const onSubmitPicks = async function(e){
     if (gd) {
       const tbTotal = tiebreaker && tiebreaker.total !== "" ? Number(tiebreaker.total) : NaN;
       if (Number.isNaN(tbTotal)) {
-        if (!gdDeferred) { setMsg("Enter total points for the College GameDay tiebreaker."); setSubmitting(false); return; }
+        if (!gdDeferred) { setMsg(isBowlWeek(year, week) ? "Enter total points for the tiebreaker game." : "Enter total points for the College GameDay tiebreaker."); setSubmitting(false); return; }
       } else {
         payload.tiebreaker = { gameId: gd.id, total: tbTotal };
       }
@@ -2500,9 +2603,41 @@ const onSubmitPicks = async function(e){
     }
   };
 
+  const bracketLockMs = bracketCfg?.lockAt?.toMillis?.() ?? 0;
+  const offerContests = isBowlWeek(year, week) && bracketCfg?.open === true && Number(bracketCfg.year) === Number(year) && Date.now() < bracketLockMs;
+  const contestChoice = chosenContest ?? readContestChoice(year);
+  const goToBracket = () => { history.pushState(null, "", "/bracket"); setPage("bracket"); window.scrollTo(0, 0); };
+  const chooseContest = (c) => {
+    try { localStorage.setItem("contestChoice", `${year}:${c}`); } catch {}
+    setChosenContest(c);
+    if (c === "cfp") goToBracket();
+  };
+  // !showRules: the header's rules button still needs the page that holds the modal.
+  if (offerContests && !showRules && contestChoice !== "bowls" && contestChoice !== "both") {
+    return (<Container>
+      <Header user={user} isAdmin={isAdmin} setPage={setPage} />
+      <ContestChooser
+        bowlsClosed={picksLocked}
+        bowlDeadline={earliestGame ? kickoffLabel(earliestGame, { timeZone: "America/New_York" }) : "TBD"}
+        bracketDeadline={new Intl.DateTimeFormat("en-US", { timeZone:"America/New_York", weekday:"short", month:"short", day:"numeric", hour:"numeric", minute:"2-digit" }).format(bracketLockMs)}
+        onChoose={chooseContest}
+      />
+    </Container>);
+  }
+  const linkBtn = { background:"transparent", border:"none", padding:0, height:"auto", width:"auto", color:"#8ab4ff", textDecoration:"underline", cursor:"pointer", fontSize:13, fontWeight:600 };
+
   return (<Container>
 <Header user={user} isAdmin={isAdmin} setPage={setPage} />
-<LoadingGate ready={gamesLoaded}>
+{offerContests && (
+  <div style={{ background:"#1c1a10", border:"1px solid #5a4a1f", borderRadius:12, padding:"10px 14px", marginBottom:12, fontSize:13, lineHeight:1.5 }}>
+    <div><strong>You're on the Bowl Pick'em ($5).</strong> {contestChoice === "both" ? "Then fill out the CFP Bracket, a separate $5." : "The CFP Bracket is a separate $5 contest."}</div>
+    <div style={{ display:"flex", gap:16, marginTop:6, flexWrap:"wrap" }}>
+      <button type="button" style={linkBtn} onClick={goToBracket}>Go to CFP Bracket →</button>
+      <button type="button" style={linkBtn} onClick={() => setChosenContest("")}>Change my choice</button>
+    </div>
+  </div>
+)}
+<LoadingGate ready={gamesLoaded && !(isBowlWeek(year, week) && bracketCfg === undefined)}>
       <Card style={{ background:"#121a2b" , position:"relative" }}>
         <div style={{ position:"absolute", top:8, left:8, zIndex:2 }}>
     {(!potHidden || isAdmin) && (<>
@@ -2518,7 +2653,7 @@ const onSubmitPicks = async function(e){
   <div style={{ margin: (isPhone && potHidden && !isAdmin) ? "0 0 2px" : "20px 0 2px", lineHeight:1.25, textAlign:"center", padding: (isPhone && potHidden && !isAdmin) ? "4px 16px 0" : "20px 16px 0", width:"100%" , position:"relative"  }}>
 <div style={{ minHeight: 40 }}>
   <div style={{ fontWeight:800, fontSize:30, textDecoration:"underline", opacity:(week==null?0:1), transition:"opacity 150ms ease" }}>
-    {week == null ? "" : ("Welcome to Week " + week + "!")}
+    {week == null ? "" : isBowlWeek(year, week) ? "Welcome to Bowl Season!" : ("Welcome to Week " + week + "!")}
   </div>
 </div>
       <div style={{ marginTop:14, marginBottom:12, textAlign:"center" }}>
@@ -2729,7 +2864,10 @@ const onSubmitPicks = async function(e){
                 {grp.items.map(g => { const started = gameHasStarted(g); return (
 
               <div key={g.id} data-game-id={g.id} style={{ position:"relative",  border:"1px dashed #1f2a44", padding:12, borderRadius:12, margin:"10px auto", maxWidth: 720, width:"100%", marginBottom: 0, opacity: started ? 0.6 : 1 }}>
-          {g.gameday && (
+          {g.bowlName && (
+            <div style={{ textAlign:"center", fontSize:13, fontWeight:700, color:"#f0b429", lineHeight:1.3, margin:"0 0 10px", padding: started ? "26px 8px 0" : "0 8px" }}>{shortBowlName(g.bowlName)}</div>
+          )}
+          {g.gameday && !isBowlWeek(g.year, g.week) && (
   <>
     <img src="/logos/collegegameday.png" alt="College GameDay" style={{ position:"absolute", top:6, left:6, width:badgeSize, height:badgeSize, opacity:0.95, pointerEvents:"none" }} />
     <img src="/logos/collegegameday.png" alt="" aria-hidden="true" style={{ position:"absolute", top:badgeTop, right:badgeRight, width:badgeSize, height:badgeSize, opacity:0.95, pointerEvents:"none" }} />
@@ -2755,7 +2893,7 @@ const onSubmitPicks = async function(e){
                     </label>
                   </Row>                  {g.gameday && (
                     <div style={{ marginTop: 16, border:"1px solid #2b3a5c", borderRadius:12, padding:12, background:"#0e1524" }}>
-                      <div style={{ fontWeight:700, letterSpacing:0.5, marginBottom:6 }}>College GameDay TIEBREAKER</div>
+                      <div style={{ fontWeight:700, letterSpacing:0.5, marginBottom:6 }}>{isBowlWeek(g.year, g.week) ? "TIEBREAKER" : "College GameDay TIEBREAKER"}</div>
                       {week === 0 && (
                         <div style={{ fontSize:12, fontStyle:"italic", color:"#9aa4c7", marginBottom:8 }}>
                           Not actually CollegeGameDay, but we need a tiebreaker — and Go Noles.
@@ -2899,7 +3037,7 @@ const onSubmitPicks = async function(e){
           {isPhone && !editing && (
             <div style={{ marginTop: 16, display:"flex", flexDirection:"column", alignItems:"stretch", gap:6 }}>
               <a
-                href={`https://venmo.com/ZackSlay?txn=pay&amount=5.00&note=${encodeURIComponent("Pick'em Week " + week)}`}
+                href={`https://venmo.com/ZackSlay?txn=pay&amount=5.00&note=${encodeURIComponent("Pick'em " + weekName(year, week))}`}
                 target="_blank"
                 rel="noreferrer"
                 style={{ display:"flex", alignItems:"center", justifyContent:"center", gap:8, padding:"11px 14px", borderRadius:12, background:"#3d95ce", color:"#fff", fontWeight:700, fontSize:15, textDecoration:"none" }}
@@ -2909,7 +3047,7 @@ const onSubmitPicks = async function(e){
               <div style={{ fontSize:11.5, color:"#9aa4c7", textAlign:"center" }}>Opens Venmo with $5 and a note filled in. Come back and check the box below when it's sent.</div>
             </div>
           )}
-          <Row style={{ justifyContent: "flex-end", marginTop: 12 }}><div style={{ marginRight:"auto", display:"flex", alignItems:"center", gap:12 }}><input type="checkbox" aria-label="venmo" checked={form.venmoConfirmed} onChange={e=>setForm({...form, venmoConfirmed:e.target.checked})} /><span style={{ fontSize:12 }}>By checking this box, I confirm I have sent $5 to @ZackSlay on Venmo</span></div>
+          <Row style={{ justifyContent: "flex-end", marginTop: 12 }}><div style={{ marginRight:"auto", display:"flex", alignItems:"center", gap:12 }}><input type="checkbox" aria-label="venmo" checked={form.venmoConfirmed} onChange={e=>setForm({...form, venmoConfirmed:e.target.checked})} /><span style={{ fontSize:12 }}>By checking this box, I confirm I have sent $5{isBowlWeek(year, week) ? " for the Bowl Pick'em" : ""} to @ZackSlay on Venmo</span></div>
             <div style={{color:"#c0392b",fontSize:12,margin:"8px 0"}} role="alert">{touchedSubmit && !isValid && (errors.picks || "Please complete all required fields and picks.")}</div>
 <button type="submit" disabled={!isValid || (picksLocked && !partialEditAllowed) || submitting}>{submitting ? "Saving…" : "Submit / Update Picks"}</button>
           <div style={{ color:'#9aa4c7', margintop:-4, fontSize:13 }}>{msg}</div>
@@ -2933,6 +3071,7 @@ const onSubmitPicks = async function(e){
       Can't finish everything before the first kickoff? Check the Partial Slate box to submit what you have now and fill in the rest later with your code —
       if it's still unfinished once its deadline passes, any games left blank count as misses — unless half or fewer of the games are filled in, in which case that entry doesn't count for the pot and you won't owe the $5.
     </li>
+    {isBowlWeek(year, week) && <li><strong>Bowls and CFP Bracket:</strong> Two separate contests. Each is its own $5 buy-in with its own pot; enter either one or both.</li>}
     <li><strong>Payment:</strong> Venmo <strong>$5</strong> each week to <strong>@ZackSlay</strong> (Zack Slay).</li>
     <li><strong>Payout:</strong> <strong>Winner-take-all.</strong> The highest score wins the entire pot. If there's a tie on points, the tiebreaker decides; if still tied, the pot is split.</li>
   </ul>
@@ -3791,7 +3930,7 @@ useEffect(() => {
   })();
 }, [year]);
 
-  const weekLabelFor = (y, w) => weekLabels[`${y}_${w}`] || `Week ${w}`;
+  const weekLabelFor = (y, w) => weekLabels[`${y}_${w}`] || weekName(y, w);
 
   // Switching years mirrors the same anti-flicker/anti-stale-overwrite
   // protections already in place for week switches (see the "Previous
@@ -3882,7 +4021,7 @@ const loadAll = async () => {
     setResults(r);
     setPlayers(rows);
     setOddsUpdatedAt(Date.now());
-    setMsg(`Week ${week}  -  Included games: ${g.length}  -  Finished: ${playedGames}`);
+    setMsg(`${weekName(year, week)}  -  Included games: ${g.length}  -  Finished: ${playedGames}`);
     setBoardLoaded(true);
   } catch (e) {
     if (seq !== loadAllSeqRef.current) return;
@@ -3996,7 +4135,7 @@ useEffect(() => {
 </Field>
           </Row>
           <div style={{ marginTop: 8, lineHeight: 1.6 }}>
-            <div style={{ fontWeight: 700 }}>Leaderboard locked for Week {week}</div>
+            <div style={{ fontWeight: 700 }}>Leaderboard locked for {weekName(year, week)}</div>
             <div>Leaderboard will be activated when the first game kicks off</div>
             <div>To submit or edit picks, visit the Picks page</div>
           </div>
@@ -4442,7 +4581,7 @@ useEffect(() => {
               lineHeight: 1.6, background: "rgba(240,180,41,0.12)", color: "#f0b429",
               border: "1px solid rgba(240,180,41,0.45)", fontWeight: 600
             }}>
-              <div style={{ fontWeight: 800, fontSize: 15 }}>Leaderboard locked for Week {week}</div>
+              <div style={{ fontWeight: 800, fontSize: 15 }}>Leaderboard locked for {weekName(year, week)}</div>
               <div>It will be activated when the first game kicks off.</div>
               <div>To submit or edit picks, visit the Picks page and type in your edit code.</div>
               <div>If you lost your code, contact Zack.</div>
@@ -4537,7 +4676,7 @@ while (i < seq.length) {
     ) : (
       <th key={"grp-gameday-"+idx}
           style={{ ...headerCell, textAlign:"center", fontSize:11, padding:"1px 4px", lineHeight:1, whiteSpace:"nowrap", overflow:"hidden", textOverflow:"ellipsis", background:"rgba(0,0,0,0.04)" }} colSpan={2}>
-        College GameDay
+        {isBowlWeek(year, week) ? "Tiebreaker Game" : "College GameDay"}
       </th>
     ))}
   </>;
@@ -4547,6 +4686,7 @@ while (i < seq.length) {
                 {displayGames.map(g => (
 
                   <th key={g.id} data-game-id={g.id} style={{ ...headerCell, textAlign: "center" }}><div style={{ display:"block", width:"100%", textAlign:"center", lineHeight: 1.24 }}>
+  {g.bowlName && <div style={{ whiteSpace:"normal", fontSize:10.5, fontWeight:700, color:"#f0b429", lineHeight:1.15, marginBottom:3 }}>{shortBowlName(g.bowlName)}</div>}
   <div style={{
     whiteSpace:"nowrap",
     fontWeight:700,
@@ -4564,7 +4704,7 @@ while (i < seq.length) {
 </div></th>
                 
                 ))}{gameday ? (<th key="tb" style={{ ...headerCell, textAlign:"center" }}><div style={{ display:"block", width:"100%", textAlign:"center", lineHeight: 1.24 }}>
-  <div style={{ whiteSpace:"nowrap" }}>College GameDay</div>
+  {!isBowlWeek(year, week) && <div style={{ whiteSpace:"nowrap" }}>College GameDay</div>}
   <div style={{ whiteSpace:"nowrap" }}>Tiebreaker</div>
 </div></th>) : null}
               </tr>
@@ -7173,8 +7313,8 @@ function MissingTab({ roster, loaded, notifiedNameKeys, notifiedPlayerIds, submi
 
   const openGmailDraft = () => {
     if (missingEmails.length === 0) { alert("No email addresses on file for anyone missing."); return; }
-    const subject = `Reminder: Submit your Week ${week} picks!`;
-    const body = `Hey! Just a friendly reminder that you haven't submitted your picks for Week ${week} yet.\n\nGet them in here: https://cfbpickems.web.app\n\nDon't wait until the last minute!\n\n- Zack`;
+    const subject = `Reminder: Submit your ${weekName(year, week)} picks!`;
+    const body = `Hey! Just a friendly reminder that you haven't submitted your picks for ${weekName(year, week)} yet.\n\nGet them in here: https://cfbpickems.web.app\n\nDon't wait until the last minute!\n\n- Zack`;
     const url = `https://mail.google.com/mail/?view=cm&fs=1&tf=1&bcc=${encodeURIComponent(missingEmails.join(","))}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
     window.open(url, "_blank", "noopener,noreferrer");
   };
@@ -7182,8 +7322,8 @@ function MissingTab({ roster, loaded, notifiedNameKeys, notifiedPlayerIds, submi
   const openIntroEmailDraft = () => {
     if (missingEmails.length === 0) { alert("No email addresses on file for anyone missing."); return; }
     if (deadlineLabel === "TBD") { alert("Couldn't determine this week's deadline yet (games haven't loaded). Try again in a moment."); return; }
-    const subject = `CFB Pick 'Ems: Week ${week} is officially open!`;
-    const body = `Week ${week} is here, and the CFB Pick 'Ems is officially open.\n\nhttps://cfbpickems.web.app\n\nGet your picks in before ${deadlineLabel}.\n\nIf you want to be opted out just reply "STOP".`;
+    const subject = `CFB Pick 'Ems: ${isBowlWeek(year, week) ? "Bowl season" : `Week ${week}`} is officially open!`;
+    const body = `${isBowlWeek(year, week) ? "Bowl season" : `Week ${week}`} is here, and the CFB Pick 'Ems is officially open.\n\nhttps://cfbpickems.web.app\n\nGet your picks in before ${deadlineLabel}.\n\nIf you want to be opted out just reply "STOP".`;
     const url = `https://mail.google.com/mail/?view=cm&fs=1&tf=1&bcc=${encodeURIComponent(missingEmails.join(","))}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
     window.open(url, "_blank", "noopener,noreferrer");
   };
@@ -7258,7 +7398,7 @@ function PhoneTextLink({ phone, firstName, week }) {
   const digits = String(phone || "").replace(/\D/g, "");
   if (digits.length < 10) return <span style={{ opacity:.9 }}>{phone || "—"}</span>;
   const num = digits.length === 10 ? `+1${digits}` : `+${digits}`;
-  const body = `Hey ${firstName || "there"}, reminder to get your CFB Pick'em picks in${hasWeekValue(week) ? ` for Week ${week}` : " this week"}! https://cfbpickems.web.app`;
+  const body = `Hey ${firstName || "there"}, reminder to get your CFB Pick'em picks in${hasWeekValue(week) ? (Number(week) === BOWL_WEEK ? " for the Bowl Games" : ` for Week ${week}`) : " this week"}! https://cfbpickems.web.app`;
   return (
     <a href={`sms:${num}?&body=${encodeURIComponent(body)}`} title="Opens your Messages app with a reminder ready to send"
        style={{ color:"#6aa2ff", textDecoration:"underline", whiteSpace:"nowrap" }}>
@@ -7898,7 +8038,7 @@ function MySeasonPage({ user, isAdmin, setPage }) {
       }
     })();
   }, []);
-  const weekLabelFor = (y, w) => weekLabels[`${y}_${w}`] || `Week ${w}`;
+  const weekLabelFor = (y, w) => weekLabels[`${y}_${w}`] || weekName(y, w);
 
   const onSubmit = async (e) => {
     e.preventDefault();
@@ -8075,7 +8215,7 @@ function OverallLeaderboardPage({ user, isAdmin, setPage }) {
       }
     })();
   }, []);
-  const weekLabelFor = (y, w) => weekLabels[`${y}_${w}`] || `Week ${w}`;
+  const weekLabelFor = (y, w) => weekLabels[`${y}_${w}`] || weekName(y, w);
 
   const [live, setLive] = useState({ year: null, week: null });
   useEffect(() => {
@@ -8820,6 +8960,11 @@ function AdminPage({ user, isAdmin, setPage }) {
       const all = await listGames({ year, week, includedOnly: false });
       const includedDb = all.filter(x => x.included).length;
 
+      if (d.bowls) {
+        setMsg(`Imported ${d.writtenTotal} bowl game(s), ${includedDb} included. Skipped ${d.skippedTbd} with teams still TBD.`);
+        setGames(all);
+        return;
+      }
       setMsg(
         `Imported ${d.writtenTotal} game(s). Included (FBS): ${includedDb}. ` +
         `[debug: tried=${d.sourceTried.join("??'") || "none"}, cfbdWeek=${d.cfbdGames}, fbsNames=${d.fbsTeamNames}, espnDirect=${d.espnDirect}, espnProxy=${d.espnProxy}]`
@@ -8852,7 +8997,9 @@ function AdminPage({ user, isAdmin, setPage }) {
       const ourGames = await listGames({ year, week, includedOnly: false });
       const byKey = new Map(ourGames.map(g => [gameIdFrom(g.home, g.away), g]));
 
-      const qs = new URLSearchParams({ year: String(year), week: String(week), seasonType: "regular" });
+      const qs = new URLSearchParams(isBowlWeek(year, week)
+        ? { year: String(year), week: "1", seasonType: "postseason" }
+        : { year: String(year), week: String(week), seasonType: "regular" });
       const res = await fetch(`https://api.collegefootballdata.com/lines?${qs}`, {
         headers: { Authorization: `Bearer ${apiKey}` }
       });
@@ -8903,6 +9050,7 @@ function AdminPage({ user, isAdmin, setPage }) {
       if (!apiKey) throw new Error("CFBD API key missing - save it above first.");
       if (!hasWeekValue(year) || !hasWeekValue(week)) throw new Error("Select a year/week first.");
 
+      if (isBowlWeek(year, week)) throw new Error("Bowl game ranks come in with Import week - nothing to sync.");
       const rankMap = await buildRankMap(apiKey, year, week);
       // An empty result (bad key, CFBD outage, no poll yet) would otherwise
       // blank every game's rank below.
@@ -9149,9 +9297,9 @@ await setDoc(doc(db,"config","app"), { currentYear: year, currentWeek: week, upd
 
           <AdminActionRow
             label="Opening Notification"
-            description={`Pushes a "Week ${week ?? ""} is open" alert to everyone.`}
+            description={`Pushes a "${isBowlWeek(year, week) ? "Bowl season" : `Week ${week ?? ""}`} is open" alert to everyone.`}
           >
-            <button style={adminBtn("success", { padding:"7px 14px", fontSize:13 })} onClick={async()=>{ try { await addDoc(collection(db,"notificationOutbox"), { title: `🏈 Week ${week} is open`, body: "Picks are open — submit yours on the Picks page.", createdAt: serverTimestamp() }); setMsg(`Push notification sent to everyone for Week ${week}.`); } catch(e) { console.error(e); setMsg("Failed to send notification"); } }}>Notify Players</button>
+            <button style={adminBtn("success", { padding:"7px 14px", fontSize:13 })} onClick={async()=>{ try { await addDoc(collection(db,"notificationOutbox"), { title: `🏈 ${isBowlWeek(year, week) ? "Bowl season" : `Week ${week}`} is open`, body: "Picks are open — submit yours on the Picks page.", createdAt: serverTimestamp() }); setMsg(`Push notification sent to everyone for Week ${week}.`); } catch(e) { console.error(e); setMsg("Failed to send notification"); } }}>Notify Players</button>
           </AdminActionRow>
 
           <AdminActionRow
@@ -9304,6 +9452,7 @@ await setDoc(doc(db,"config","app"), { currentYear: year, currentWeek: week, upd
       )}
       <div style={{ marginBottom: 16, textAlign:"left", whiteSpace: isMobile ? "normal" : "nowrap", overflow: isMobile ? "visible" : "hidden", textOverflow: isMobile ? "clip" : "ellipsis", minWidth:0, flex: isMobile ? "1 1 auto" : undefined }}>
         <strong style={{ display:"inline-flex", flexWrap:"wrap", justifyContent: isMobile ? "flex-start" : "center", alignItems:"center", width:"100%", textAlign:"center", rowGap:"0", lineHeight: 1.24, fontWeight:700, fontSize: fitFontByLen(((teamLabelNoMascot(g.away,g.awayRank)||"").length + (teamLabelNoMascot(g.home,g.homeRank)||"").length)), gap:6 }}>
+          {g.bowlName && <span style={{ flexBasis:"100%", textAlign: isMobile ? "left" : "center", fontSize:12, color:"#f0b429" }}>{shortBowlName(g.bowlName)}</span>}
           <TeamLogo school={g.away} size={48} /> <div style={{ width:96, textAlign:"center", fontWeight:700, fontSize:13, lineHeight:1.15, whiteSpace:"normal", overflowWrap:"anywhere" }}>{teamLabelNoMascot(g.away, g.awayRank)}</div> @ <TeamLogo school={g.home} size={48} /> <div style={{ width:96, textAlign:"center", fontWeight:700, fontSize:13, lineHeight:1.15, whiteSpace:"normal", overflowWrap:"anywhere" }}>{teamLabelNoMascot(g.home, g.homeRank)}</div>
         </strong>
         {isMobile && (g.formattedSpread || g.overUnder != null) && (
@@ -9393,7 +9542,7 @@ function ReceiptPage({ setPage }) {
       <Card style={{ maxWidth: 900, padding: isMobile ? 12 : 16 }}>
         <div style={{ display:"flex", alignItems:"center", gap:10 }}>
           <span style={{ fontSize:28 }}>✅</span>
-          <h2 style={{ margin:0 }}>Picks Submitted — Week {receipt.week}</h2>
+          <h2 style={{ margin:0 }}>Picks Submitted — {weekName(receipt.year, receipt.week)}</h2>
         </div>
         <div style={{ fontSize:13, color:"#9aa4c7", margin:"8px 0 4px" }}>
           <strong style={{ color:"#f0b429" }}>Screenshot this page</strong> as your record. Use your code + last name to edit before kickoff.
@@ -9462,9 +9611,18 @@ function ReceiptPage({ setPage }) {
 
         {gd && receipt?.tiebreaker && (
           <div style={{ marginTop: 16, padding:"12px 14px", borderRadius:12, background:"#0e1730", border:"1px solid #f0b429" }}>
-            <div style={{ fontSize:12, color:"#f0b429", fontWeight:700, marginBottom:4 }}>College GameDay Tiebreaker</div>
+            <div style={{ fontSize:12, color:"#f0b429", fontWeight:700, marginBottom:4 }}>{isBowlWeek(receipt.year, receipt.week) ? "Tiebreaker" : "College GameDay Tiebreaker"}</div>
             <div style={{ fontSize:14, fontWeight:600 }}>
               Total points: {receipt.tiebreaker.total ?? "(not set)"}
+            </div>
+          </div>
+        )}
+
+        {isBowlWeek(receipt.year, receipt.week) && readContestChoice(receipt.year) === "both" && (
+          <div style={{ marginTop:16, padding:"12px 14px", borderRadius:12, background:"#1c1a10", border:"1px solid #5a4a1f", fontSize:14, lineHeight:1.5 }}>
+            <strong>One more:</strong> your CFP Bracket is a separate $5 and isn't submitted yet.
+            <div style={{ marginTop:8 }}>
+              <button type="button" style={adminBtn("primary")} onClick={()=>{ localStorage.removeItem("receipt"); window.history.pushState(null, "", "/bracket"); setPage("bracket"); window.scrollTo(0, 0); }}>Fill out CFP Bracket →</button>
             </div>
           </div>
         )}
@@ -9496,6 +9654,18 @@ function ModalOverlay({ children }) {
     </div>
   );
 }
+function BracketRoute({ user, isAdmin, setPage }) {
+  const isMobile = useIsMobile();
+  return (
+    <CfpBracketPage
+      header={<Header user={user} isAdmin={isAdmin} setPage={setPage} />}
+      isAdmin={isAdmin}
+      isMobile={isMobile}
+      label={teamLabelNoMascot}
+      bowlName={shortBowlName}
+    />
+  );
+}
 export default function App() {
   const { user, isAdmin } = useAuthAdmin();
   const [page, setPage] = useState("picks");
@@ -9504,7 +9674,7 @@ export default function App() {
     const readPath = () => {
       const p = (window.location.pathname || "/").replace(/^\/|\/$/g, "");
       if (p === "") { setPage("picks"); return; }
-      if (p === "picks" || p === "leader" || p === "admin" || p === "myseason" || p === "overall") { setPage(p); return; }
+      if (p === "picks" || p === "leader" || p === "admin" || p === "myseason" || p === "overall" || p === "bracket") { setPage(p); return; }
       if (p === "admin/picks") { setPage("adminpicks"); return; }
       if (p === "admin/notifications") { setPage("adminnotifications"); return; }
       if (p === "admin/payments") { setPage("adminpayments"); return; }
@@ -9530,6 +9700,7 @@ export default function App() {
       {page === "leader" && <LeaderboardPage user={user} isAdmin={isAdmin} setPage={setPage} />}
       {page === "myseason" && <MySeasonPage user={user} isAdmin={isAdmin} setPage={setPage} />}
       {page === "overall" && <OverallLeaderboardPage user={user} isAdmin={isAdmin} setPage={setPage} />}
+      {page === "bracket" && <BracketRoute user={user} isAdmin={isAdmin} setPage={setPage} />}
       {page === "admin" && <AdminPage user={user} isAdmin={isAdmin} setPage={setPage} />}
       {page === "adminpicks" && <PlayerManagementPage user={user} isAdmin={isAdmin} setPage={setPage} initialTab="picks" />}
       {page === "adminnotifications" && <AdminNotificationsPage user={user} isAdmin={isAdmin} setPage={setPage} />}

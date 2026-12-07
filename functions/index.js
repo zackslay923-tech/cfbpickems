@@ -404,8 +404,13 @@ function normalizeEspnItems(events) {
   return mapObj;
 }
 
+// Bowl season is stored as its own pool "week" - mirrored from web/src/App.jsx.
+const BOWL_WEEK = 16;
+const isBowlWeek = (year, week) => Number(year) >= 2026 && Number(week) === BOWL_WEEK;
+
 async function fetchEspnScoreboard(year, week) {
-  const url = `https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?year=${encodeURIComponent(year)}&week=${encodeURIComponent(week)}&seasontype=2&groups=80`;
+  const params = isBowlWeek(year, week) ? "week=1&seasontype=3&limit=300" : `week=${encodeURIComponent(week)}&seasontype=2`;
+  const url = `https://site.api.espn.com/apis/site/v2/sports/football/college-football/scoreboard?year=${encodeURIComponent(year)}&${params}&groups=80`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`ESPN scoreboard ${res.status}`);
   const json = await res.json();
@@ -459,7 +464,9 @@ async function syncOddsForWeek(db, year, week) {
   if (gamesSnap.empty) return 0;
   const byKey = new Map(gamesSnap.docs.map(d => [toKey(d.data().away, d.data().home), d.id]));
 
-  const qs = new URLSearchParams({ year: String(year), week: String(week), seasonType: "regular" });
+  const qs = new URLSearchParams(isBowlWeek(year, week)
+    ? { year: String(year), week: "1", seasonType: "postseason" }
+    : { year: String(year), week: String(week), seasonType: "regular" });
   const res = await fetch(`https://api.collegefootballdata.com/lines?${qs}`, {
     headers: { Authorization: `Bearer ${token}` }
   });

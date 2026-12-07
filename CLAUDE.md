@@ -20,6 +20,10 @@ Weekly college-football pick'em pool (~30 players, $5 entry, winner-take-all). O
 - Partial slate is opt-in (`partial: true`): only the first day's games are required up front. If still incomplete after `editDeadline` with half or fewer of the games filled in, the entry is forfeited: excluded from the pot, standings, and Payment Tracking (`isForfeitedPick`, derived on the fly; nothing stored). More than half filled still plays, blanks count as misses.
 - The leaderboard shows 🔒 for a day's picks until that day's first kickoff (admins and past weeks see everything).
 
+## Bowls and CFP bracket
+- Bowl season is pool week 16 (`BOWL_WEEK`, years >= 2026) in both `web/src/App.jsx` and `functions/index.js`; it imports from ESPN's postseason feed with `bowlName` on each game. Same pick/lock rules as any week.
+- The CFP bracket is a separate $5 contest: `components/CfpBracket.jsx`, logic in `lib/cfp.js`, entries in `brackets/{year}_{code}`, settings in `config/cfpBracket` (seeds, `lockAt` = first playoff kickoff, enforced by Firestore rules). Points 1/2/4/8 by round, tiebreaker = championship total. Results are read live from ESPN, not stored.
+
 ## Data model notes
 - `picks/{year}_W{week}_{code}`; per-week uniqueness via `keys/*` lock docs (email/phone/venmo). `paid` is toggled by an admin on Payment Tracking.
 - `config/live` = current year/week; `config/app` = locks and notification settings.

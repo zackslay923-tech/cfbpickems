@@ -88,6 +88,35 @@ service cloud.firestore {
       );
     }
 
+    // CFP bracket contest (separate from weekly picks). Entries close at the
+    // first playoff kickoff stored in config/cfpBracket, enforced here.
+    // Players can never set or change their own `paid` flag.
+    function bracketsOpen() {
+      let c = get(/databases/$(database)/documents/config/cfpBracket).data;
+      return c.open == true && request.time < c.lockAt;
+    }
+
+    match /brackets/{bracketId} {
+      allow get: if true;
+      allow list: if true;
+      allow create: if isAdmin() || (bracketsOpen()
+        && bracketId == string(request.resource.data.year) + '_' + request.resource.data.code
+        && request.resource.data.code.matches('^[0-9]{6}$')
+        && request.resource.data.firstName is string
+        && request.resource.data.lastName is string
+        && request.resource.data.lastNameLower is string
+        && request.resource.data.venmo is string
+        && request.resource.data.picks is map
+        && request.resource.data.tiebreaker is number
+        && !('paid' in request.resource.data));
+      allow update: if isAdmin() || (bracketsOpen()
+        && request.resource.data.code == resource.data.code
+        && request.resource.data.year == resource.data.year
+        && request.resource.data.lastNameLower == resource.data.lastNameLower
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['paid']));
+      allow delete: if isAdmin();
+    }
+
     // Keys: helper collection
     match /keys/{keyId} {
       allow get: if true;
