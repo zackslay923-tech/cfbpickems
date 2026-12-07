@@ -250,6 +250,8 @@ export default function CfpBracketPage({ header, isAdmin, isMobile, label, bowlN
     const c = code || String(Math.floor(100000 + Math.random() * 900000));
     const id = `${season}_${c}`;
     const venmoKey = form.venmo.trim().toLowerCase().replace(/^@+/, "");
+    let pushToken = null;
+    try { pushToken = localStorage.getItem("pushToken"); } catch {}
     try {
       await runTransaction(db, async (tx) => {
         const lockRef = doc(db, "keys", `${season}_CFP_venmo_${venmoKey}`);
@@ -264,9 +266,11 @@ export default function CfpBracketPage({ header, isAdmin, isMobile, label, bowlN
           venmo: form.venmo.trim(),
           venmoConfirmed: true,
           picks, tiebreaker: Number(tiebreaker),
+          ...(pushToken ? { pushToken } : {}),
           updatedAt: serverTimestamp(),
         }, { merge: true });
       });
+      if (pushToken) setDoc(doc(db, "pushTokens", pushToken), { name: `${form.firstName} ${form.lastName}`.trim() }, { merge: true }).catch(() => {});
       setCode(c);
       setMsg(`Saved! Your bracket code is ${c} — keep it to make changes before the first kickoff.`);
     } catch (e) {

@@ -162,8 +162,13 @@ function deviceNameKey(name) {
 // included here (even if the admin has personally submitted), so admins
 // keep getting every reminder tier to verify the automation is firing.
 async function getSubmittedTokensForWeek(db, year, week) {
+  return tokensForSubmissions(db, db.collection("picks").where("year", "==", year).where("week", "==", week));
+}
+
+// Shared with the CFP bracket reminders, which pass a brackets query instead.
+async function tokensForSubmissions(db, submissionsQuery) {
   const [picksSnap, tokensSnap] = await Promise.all([
-    db.collection("picks").where("year", "==", year).where("week", "==", week).get(),
+    submissionsQuery.get(),
     db.collection("pushTokens").get()
   ]);
 
@@ -972,6 +977,56 @@ async function maybeSendReminders(db) {
   });
 }
 
+// The CFP bracket has its own deadline (config/cfpBracket.lockAt) and gets the
+// same countdown reminders as the weekly picks, under the same on/off
+// switches, skipping anyone who already has a bracket in.
+const BRACKET_REMINDERS = [
+  { enabledField: "reminder2dEnabled", sentField: "bracketReminder2dSentKey",
+    title: () => "🏆 CFP Bracket is due in 2 days",
+    shouldFire: ({ minsUntil }) => minsUntil <= 2880 },
+  { enabledField: "reminder1dEnabled", sentField: "bracketReminder1dSentKey",
+    title: () => "🏆 CFP Bracket is due in 1 day",
+    shouldFire: ({ minsUntil }) => minsUntil <= 1440 },
+  { enabledField: "reminderMorningEnabled", sentField: "bracketReminderMorningSentKey",
+    title: (lockMs) => `🏆 CFP Brackets are due today at ${etTimeLabel(lockMs)}`,
+    shouldFire: ({ lockMs, now }) => etDateStr(new Date(lockMs)) === etDateStr(new Date(now)) && toMinutes(nowTimeET()) >= 9 * 60 },
+  { enabledField: "reminder2hEnabled", sentField: "bracketReminder2hSentKey",
+    title: () => "🏆 CFP Brackets close in about 2 hours",
+    shouldFire: ({ minsUntil }) => minsUntil <= 120 },
+  { enabledField: "reminderEnabled", sentField: "bracketReminderSentKey",
+    title: () => "🏆 CFP Brackets close in about an hour",
+    shouldFire: ({ minsUntil }) => minsUntil <= 60 }
+];
+
+async function maybeSendBracketReminders(db) {
+  const snap = await db.doc("config/cfpBracket").get();
+  const cfg = snap.exists ? snap.data() : null;
+  const lockMs = cfg?.lockAt?.toMillis?.();
+  if (!cfg || cfg.open !== true || !Number.isFinite(lockMs)) return;
+  const now = Date.now();
+  const minsUntil = (lockMs - now) / 60000;
+  if (minsUntil <= 0) return;
+
+  const due = BRACKET_REMINDERS.filter(t => t.shouldFire({ minsUntil, lockMs, now }));
+  if (!due.length) return;
+
+  const appSnap = await db.doc("config/app").get();
+  const notifications = (appSnap.exists ? appSnap.data() : {}).notifications || {};
+  const key = `${cfg.year}_CFP`;
+
+  for (const tier of due) {
+    if (notifications[tier.enabledField] === false || notifications[tier.sentField] === key) continue;
+    const excludeTokens = await tokensForSubmissions(db, db.collection("brackets").where("year", "==", Number(cfg.year)));
+    const title = tier.title(lockMs);
+    await sendPush({ title, body: "Fill out your playoff bracket - it's a separate $5 from the Bowl Pick'em." }, { excludeTokens });
+    await postChatBanner(db, title);
+    await db.doc("config/app").set(
+      { notifications: { [tier.sentField]: key }, updatedAt: admin.firestore.FieldValue.serverTimestamp() },
+      { merge: true }
+    );
+  }
+}
+
 // How long past a game's scheduled kickoff to wait before treating a
 // still-missing winner as "stuck" (CFBD name mismatch, API hiccup, etc.)
 // rather than just a long or weather-delayed game. Generous on purpose - a
@@ -1106,6 +1161,11 @@ exports.publishLiveMap = onSchedule(
       await maybeSendReminders(db);
     } catch (e) {
       logger.warn("publishLiveMap: kickoff reminder check failed", e?.message || e);
+    }
+    try {
+      await maybeSendBracketReminders(db);
+    } catch (e) {
+      logger.warn("publishLiveMap: bracket reminder check failed", e?.message || e);
     }
     try {
       await maybeAlertStuckGames(db);

@@ -9307,7 +9307,7 @@ await setDoc(doc(db,"config","app"), { currentYear: year, currentWeek: week, upd
             label="Opening Notification"
             description={`Pushes a "${isBowlWeek(year, week) ? "Bowl season" : `Week ${week ?? ""}`} is open" alert to everyone.`}
           >
-            <button style={adminBtn("success", { padding:"7px 14px", fontSize:13 })} onClick={async()=>{ try { await addDoc(collection(db,"notificationOutbox"), { title: `🏈 ${isBowlWeek(year, week) ? "Bowl season" : `Week ${week}`} is open`, body: "Picks are open — submit yours on the Picks page.", createdAt: serverTimestamp() }); setMsg(`Push notification sent to everyone for Week ${week}.`); } catch(e) { console.error(e); setMsg("Failed to send notification"); } }}>Notify Players</button>
+            <button style={adminBtn("success", { padding:"7px 14px", fontSize:13 })} onClick={async()=>{ try { const withBracket = isBowlWeek(year, week) && (await getDoc(doc(db,"config","cfpBracket"))).data()?.open === true; await addDoc(collection(db,"notificationOutbox"), { title: withBracket ? "🏈🏆 Bowl season and the CFP Bracket are open" : `🏈 ${isBowlWeek(year, week) ? "Bowl season" : `Week ${week}`} is open`, body: withBracket ? "The Bowl Pick'em and CFP Bracket are open. Each is a separate $5 — play one or both." : "Picks are open — submit yours on the Picks page.", createdAt: serverTimestamp() }); setMsg(`Push notification sent to everyone for ${weekName(year, week)}.`); } catch(e) { console.error(e); setMsg("Failed to send notification"); } }}>Notify Players</button>
           </AdminActionRow>
 
           <AdminActionRow
