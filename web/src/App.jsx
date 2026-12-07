@@ -731,6 +731,8 @@ const shortBowlName = (name) => String(name || "")
   .replace(/ Presented by .*$/i, "")
   .replace(/ at the /, " · ");
 
+const bowlTitle = (g) => [shortBowlName(g.bowlName), g.bowlCity].filter(Boolean).join(" · ");
+
 // Renders "#7 Team" if rank is 1..25, else just "Team"
 function teamLabel(name, rank) {
   const n = Number(rank);
@@ -1658,6 +1660,7 @@ async function importBowls({ year, week }) {
       awayRank: rankOf(away), homeRank: rankOf(home),
       startTimeStr: ev.date,
       bowlName: comp.notes?.[0]?.headline || null,
+      bowlCity: [comp.venue?.address?.city, comp.venue?.address?.state || comp.venue?.address?.country].filter(Boolean).join(", ") || null,
       order: ++order, orderDay: perDay.get(dayKey),
       ...(existing.has(id) ? {} : { included: true }),
     }, { merge: true });
@@ -2865,7 +2868,7 @@ const onSubmitPicks = async function(e){
 
               <div key={g.id} data-game-id={g.id} style={{ position:"relative",  border:"1px dashed #1f2a44", padding:12, borderRadius:12, margin:"10px auto", maxWidth: 720, width:"100%", marginBottom: 0, opacity: started ? 0.6 : 1 }}>
           {g.bowlName && (
-            <div style={{ textAlign:"center", fontSize:13, fontWeight:700, color:"#f0b429", lineHeight:1.3, margin:"0 0 10px", padding: started ? "26px 8px 0" : "0 8px" }}>{shortBowlName(g.bowlName)}</div>
+            <div style={{ textAlign:"center", fontSize:13, fontWeight:700, color:"#f0b429", lineHeight:1.3, margin:"0 0 10px", padding: started ? "26px 8px 0" : "0 8px" }}>{bowlTitle(g)}</div>
           )}
           {g.gameday && !isBowlWeek(g.year, g.week) && (
   <>
@@ -4686,7 +4689,7 @@ while (i < seq.length) {
                 {displayGames.map(g => (
 
                   <th key={g.id} data-game-id={g.id} style={{ ...headerCell, textAlign: "center" }}><div style={{ display:"block", width:"100%", textAlign:"center", lineHeight: 1.24 }}>
-  {g.bowlName && <div style={{ whiteSpace:"normal", fontSize:10.5, fontWeight:700, color:"#f0b429", lineHeight:1.15, marginBottom:3 }}>{shortBowlName(g.bowlName)}</div>}
+  {g.bowlName && <div style={{ whiteSpace:"normal", fontSize:10.5, fontWeight:700, color:"#f0b429", lineHeight:1.15, marginBottom:3 }}>{bowlTitle(g)}</div>}
   <div style={{
     whiteSpace:"nowrap",
     fontWeight:700,
@@ -9457,7 +9460,7 @@ await setDoc(doc(db,"config","app"), { currentYear: year, currentWeek: week, upd
       )}
       <div style={{ marginBottom: 16, textAlign:"left", whiteSpace: isMobile ? "normal" : "nowrap", overflow: isMobile ? "visible" : "hidden", textOverflow: isMobile ? "clip" : "ellipsis", minWidth:0, flex: isMobile ? "1 1 auto" : undefined }}>
         <strong style={{ display:"inline-flex", flexWrap:"wrap", justifyContent: isMobile ? "flex-start" : "center", alignItems:"center", width:"100%", textAlign:"center", rowGap:"0", lineHeight: 1.24, fontWeight:700, fontSize: fitFontByLen(((teamLabelNoMascot(g.away,g.awayRank)||"").length + (teamLabelNoMascot(g.home,g.homeRank)||"").length)), gap:6 }}>
-          {g.bowlName && <span style={{ flexBasis:"100%", textAlign: isMobile ? "left" : "center", fontSize:12, color:"#f0b429" }}>{shortBowlName(g.bowlName)}</span>}
+          {g.bowlName && <span style={{ flexBasis:"100%", textAlign: isMobile ? "left" : "center", fontSize:12, color:"#f0b429" }}>{bowlTitle(g)}</span>}
           <TeamLogo school={g.away} size={48} /> <div style={{ width:96, textAlign:"center", fontWeight:700, fontSize:13, lineHeight:1.15, whiteSpace:"normal", overflowWrap:"anywhere" }}>{teamLabelNoMascot(g.away, g.awayRank)}</div> @ <TeamLogo school={g.home} size={48} /> <div style={{ width:96, textAlign:"center", fontWeight:700, fontSize:13, lineHeight:1.15, whiteSpace:"normal", overflowWrap:"anywhere" }}>{teamLabelNoMascot(g.home, g.homeRank)}</div>
         </strong>
         {isMobile && (g.formattedSpread || g.overUnder != null) && (

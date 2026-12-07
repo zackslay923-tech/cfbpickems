@@ -1,9 +1,9 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { collection, doc, onSnapshot, query, where, getDoc, setDoc, runTransaction, serverTimestamp, Timestamp } from "firebase/firestore";
 import { db } from "../firebase";
 import TeamLogo from "./TeamLogo";
 import {
-  SLOTS, SLOT_IDS, ROUNDS, ROUND_POINTS, MAX_POINTS, CFP_ENTRY_FEE,
+  SLOTS, SLOT_IDS, ROUND_POINTS, MAX_POINTS, CFP_ENTRY_FEE,
   teamsFor, sanitizePicks, seedsFromEvents, firstKickoffMs, resultsFromEvents, rankBrackets,
 } from "../lib/cfp";
 
@@ -19,7 +19,22 @@ const muted = { color: "#9aa4c7", fontSize: 12.5, lineHeight: 1.5 };
 const etLabel = (ms) =>
   new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ms);
 
-function TeamButton({ team, seed, label, selected, disabled, mark, score, onClick }) {
+// Top-to-bottom order of games in each column, matching ESPN's bracket: each
+// consecutive pair feeds one game in the next column. A number is a bye seed.
+const COLUMNS = [
+  { round: "r1", tab: "First Round", cells: ["r1_b", 4, "r1_a", 1, "r1_c", 3, "r1_d", 2] },
+  { round: "qf", tab: "Quarterfinals", cells: ["qf_b", "qf_a", "qf_c", "qf_d"] },
+  { round: "sf", tab: "Semifinals", cells: ["sf_a", "sf_b"] },
+  { round: "final", tab: "Championship", cells: ["final"] },
+];
+const CELL_H = 128; // height of one cell in the left-most column shown
+const GAP = 20;
+const line = "1px solid #3a4668";
+
+const shortWhen = (ms) =>
+  new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(ms).replace(", ", " · ");
+
+function TeamRow({ team, seed, label, selected, disabled, mark, score, onClick }) {
   return (
     <button
       type="button"
@@ -27,72 +42,138 @@ function TeamButton({ team, seed, label, selected, disabled, mark, score, onClic
       disabled={disabled || !team}
       aria-pressed={selected}
       style={{
-        display: "flex", alignItems: "center", gap: 10, width: "100%", textAlign: "left",
-        padding: "8px 10px", borderRadius: 10, color: "#eef2ff", cursor: disabled || !team ? "default" : "pointer",
-        background: selected ? "rgba(59,130,246,0.22)" : "#0e1524",
-        border: selected ? "2px solid #3b82f6" : "2px solid transparent",
+        display: "flex", alignItems: "center", gap: 7, width: "100%", height: 34, minHeight: 0, textAlign: "left",
+        padding: "0 8px", border: 0, borderLeft: selected ? "4px solid #3b82f6" : "4px solid transparent", borderRadius: 0,
+        background: selected ? "rgba(59,130,246,0.22)" : "transparent", color: "#eef2ff", opacity: 1,
+        cursor: disabled || !team ? "default" : "pointer",
       }}
     >
-      <span style={{ width: 20, fontSize: 11, color: "#9aa4c7", textAlign: "right", flexShrink: 0 }}>{seed || ""}</span>
-      <span style={{ width: 30, height: 30, flexShrink: 0 }}>{team ? <TeamLogo school={team} size={30} /> : null}</span>
-      <span style={{ flex: 1, minWidth: 0, fontWeight: 700, fontSize: 13.5, opacity: team ? 1 : 0.5 }}>{team ? label(team) : "Pick the earlier game"}</span>
-      {score != null && <span style={{ fontWeight: 800, fontSize: 14 }}>{score}</span>}
+      <span style={{ width: 22, height: 22, flexShrink: 0 }}>{team ? <TeamLogo school={team} size={22} /> : <span style={{ display: "block", width: 18, height: 18, margin: 2, borderRadius: 4, background: "#222c48" }} />}</span>
+      <span style={{ width: 15, fontSize: 11, color: "#9aa4c7", textAlign: "right", flexShrink: 0 }}>{seed || ""}</span>
+      <span style={{ flex: 1, minWidth: 0, fontWeight: selected ? 800 : 600, fontSize: 12.5, lineHeight: 1.1, color: team ? "#eef2ff" : "#7d8ab8", overflow: "hidden" }}>{team ? label(team) : "TBD"}</span>
+      {score != null && <span style={{ fontWeight: 800, fontSize: 13 }}>{score}</span>}
       {mark && <span aria-label={mark === "✓" ? "correct" : "wrong"} style={{ fontWeight: 800, color: mark === "✓" ? "#22c55e" : "#f0596b" }}>{mark}</span>}
+      {!mark && selected && !disabled && <span aria-hidden="true" style={{ fontWeight: 800, color: "#8ab4ff" }}>✓</span>}
     </button>
   );
 }
 
 // `picks` drives which teams appear in later rounds; with onPick it's the
 // entry form, without it a read-only view marked against real results.
-function BracketView({ seeds, picks, results, label, bowlName, onPick }) {
+function BracketView({ seeds, picks, results, label, bowlName, onPick, isMobile }) {
+  const [start, setStart] = useState(0);
+  const scroller = useRef(null);
   const seedOf = useMemo(() => new Map(Object.entries(seeds).map(([s, n]) => [n, s])), [seeds]);
-  return ROUNDS.map((round) => (
-    <section key={round.key} style={{ marginTop: 16 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8 }}>
-        <span style={{ fontWeight: 800, fontSize: 15 }}>{round.title}</span>
-        <span style={muted}>{ROUND_POINTS[round.key]} pt{ROUND_POINTS[round.key] === 1 ? "" : "s"} each</span>
+  const width = isMobile ? 246 : 220;
+
+  const show = (i) => {
+    setStart(i);
+    if (scroller.current) scroller.current.scrollLeft = 0;
+  };
+  const gamesIn = (col) => col.cells.filter((c) => typeof c === "string");
+  const pickedIn = (col) => gamesIn(col).filter((s) => picks[s]).length;
+
+  const renderGame = (slot) => {
+    const game = results.games[slot];
+    const winner = results.winners[slot];
+    // ESPN lists the lower-seeded side on top.
+    const teams = slot === "final" ? teamsFor(slot, seeds, picks) : teamsFor(slot, seeds, picks).slice().reverse();
+    const round = SLOTS[slot].round;
+    const title = !game ? "" : round === "r1" ? game.city : [bowlName(game.bowl).replace(/^CFP (Quarterfinal|Semifinal) · /, ""), game.city].filter(Boolean).join(" · ");
+    const when = !game ? "" : game.state === "pre" ? shortWhen(game.kickoffMs) : game.detail;
+    return (
+      <div data-slot={slot} style={{ width: "100%" }}>
+        <div style={{ height: 26, display: "flex", alignItems: "flex-end", paddingBottom: 2, overflow: "hidden" }}>
+          <span style={{ fontSize: 10.5, fontWeight: 700, color: "#f0b429", lineHeight: "12px" }}>{title}</span>
+        </div>
+        <div style={{ background: "#0e1524", border: "1px solid #2a3655", borderRadius: 8, overflow: "hidden" }}>
+          {teams.map((team, i) => {
+            const selected = !!team && picks[slot] === team;
+            const score = game && game.state !== "pre" ? game.scores.find((s) => s.name === team)?.pts : null;
+            return (
+              <TeamRow
+                key={team || i}
+                team={team}
+                seed={seedOf.get(team)}
+                label={label}
+                selected={selected}
+                disabled={!onPick}
+                mark={!onPick && selected && winner ? (winner === team ? "✓" : "✗") : null}
+                score={Number.isFinite(score) ? score : null}
+                onClick={() => onPick?.(slot, team)}
+              />
+            );
+          })}
+          <div style={{ height: 17, padding: "0 8px", fontSize: 10, lineHeight: "17px", borderTop: "1px solid #1f2a44", color: game?.state === "live" ? "#f0596b" : "#7d8ab8", whiteSpace: "nowrap", overflow: "hidden" }}>
+            {!onPick && winner && !teams.includes(winner) ? `Won by ${label(winner)}` : when}
+          </div>
+        </div>
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10 }}>
-        {SLOT_IDS.filter((s) => SLOTS[s].round === round.key).map((slot) => {
-          const game = results.games[slot];
-          const teams = teamsFor(slot, seeds, picks);
-          const winner = results.winners[slot];
-          return (
-            <div key={slot} data-slot={slot} style={{ border: "1px dashed #2a3655", borderRadius: 12, padding: 8 }}>
-              {game && (
-                <div style={{ textAlign: "center", marginBottom: 6, lineHeight: 1.35 }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 700, color: "#f0b429" }}>{bowlName(game.bowl)}</div>
-                  <div style={{ fontSize: 11, color: game.state === "live" ? "#f0596b" : "#7d8ab8" }}>
-                    {game.state === "pre" ? etLabel(game.kickoffMs) : game.detail}
-                  </div>
+    );
+  };
+
+  const renderBye = (seed) => (
+    <div style={{ width: "100%", display: "flex", alignItems: "center", gap: 8, height: 52, boxSizing: "border-box", padding: "0 10px", background: "#0e1524", border: "1px solid #2a3655", borderRadius: 8 }}>
+      <span style={{ width: 30, height: 30, flexShrink: 0 }}><TeamLogo school={seeds[seed]} size={30} /></span>
+      <span style={{ fontSize: 11, color: "#9aa4c7" }}>{seed}</span>
+      <span style={{ flex: 1, minWidth: 0, fontWeight: 700, fontSize: 12.5, lineHeight: 1.15 }}>{label(seeds[seed])}</span>
+      <span style={{ fontSize: 10, fontWeight: 700, color: "#7d8ab8" }}>BYE</span>
+    </div>
+  );
+
+  const next = COLUMNS[start + 1];
+  const roundDone = pickedIn(COLUMNS[start]) === gamesIn(COLUMNS[start]).length;
+
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ display: "flex", gap: 6, overflowX: "auto", paddingBottom: 6 }}>
+        {COLUMNS.map((col, i) => (
+          <button
+            key={col.round}
+            type="button"
+            onClick={() => show(i)}
+            aria-current={start === i ? "step" : undefined}
+            style={{
+              flexShrink: 0, height: "auto", width: "auto", padding: "6px 12px", borderRadius: 999, fontSize: 12, fontWeight: 700, cursor: "pointer",
+              background: start === i ? "#eef2ff" : "transparent", color: start === i ? "#07152b" : "#cfd8f0", border: "1px solid #2a3655",
+            }}
+          >
+            {col.tab}{onPick && pickedIn(col) === gamesIn(col).length ? " ✓" : ""}
+          </button>
+        ))}
+      </div>
+      <div style={{ ...muted, marginBottom: 4 }}>
+        {ROUND_POINTS[COLUMNS[start].round]} point{ROUND_POINTS[COLUMNS[start].round] === 1 ? "" : "s"} per correct pick in this round.{onPick ? " Tap a team to move it on." : ""}
+      </div>
+
+      <div ref={scroller} style={{ overflowX: "auto", paddingBottom: 6, WebkitOverflowScrolling: "touch" }}>
+        <div style={{ display: "flex", gap: GAP, width: "max-content" }}>
+          {COLUMNS.slice(start).map((col, c) => (
+            <div key={col.round} style={{ width, flexShrink: 0 }}>
+              {col.cells.map((cell, i) => (
+                <div key={cell} style={{ position: "relative", height: CELL_H * 2 ** c, display: "flex", alignItems: "center" }}>
+                  {typeof cell === "string" ? renderGame(cell) : renderBye(cell)}
+                  {col.round !== "final" && (
+                    <>
+                      <span aria-hidden="true" style={{ position: "absolute", left: "100%", width: GAP / 2, top: "50%", borderTop: line }} />
+                      <span aria-hidden="true" style={{ position: "absolute", left: `calc(100% + ${GAP / 2}px)`, top: i % 2 ? 0 : "50%", height: "50%", borderLeft: line }} />
+                    </>
+                  )}
+                  {c > 0 && <span aria-hidden="true" style={{ position: "absolute", right: "100%", width: GAP / 2, top: "50%", borderTop: line }} />}
                 </div>
-              )}
-              {!game && slot.startsWith("sf") && <div style={{ textAlign: "center", marginBottom: 6, fontSize: 11.5, fontWeight: 700, color: "#f0b429" }}>CFP Semifinal</div>}
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {teams.map((team, i) => {
-                  const selected = !!team && picks[slot] === team;
-                  const mark = !onPick && selected && winner ? (winner === team ? "✓" : "✗") : null;
-                  return (
-                    <TeamButton
-                      key={team || i}
-                      team={team}
-                      seed={seedOf.get(team)}
-                      label={label}
-                      selected={selected}
-                      disabled={!onPick}
-                      mark={mark}
-                      onClick={() => onPick?.(slot, team)}
-                    />
-                  );
-                })}
-              </div>
-              {!onPick && winner && !teams.includes(winner) && <div style={{ ...muted, marginTop: 6, textAlign: "center" }}>Won by {label(winner)}</div>}
+              ))}
             </div>
-          );
-        })}
+          ))}
+        </div>
       </div>
-    </section>
-  ));
+
+      {onPick && next && roundDone && (
+        <button type="button" onClick={() => show(start + 1)} style={{ ...primary, width: "100%", marginTop: 8 }}>
+          Next: {next.tab} →
+        </button>
+      )}
+    </div>
+  );
 }
 
 export default function CfpBracketPage({ header, isAdmin, isMobile, label, bowlName }) {
@@ -282,7 +363,7 @@ export default function CfpBracketPage({ header, isAdmin, isMobile, label, bowlN
               <input style={{ ...input, gridColumn: "1 / -1" }} placeholder="Venmo @username" aria-label="Venmo" value={form.venmo} onChange={(e) => setForm({ ...form, venmo: e.target.value })} />
             </div>
 
-            <BracketView seeds={seeds} picks={picks} results={results} label={label} bowlName={bowlName} onPick={pick} />
+            <BracketView seeds={seeds} picks={picks} results={results} label={label} bowlName={bowlName} onPick={pick} isMobile={isMobile} />
 
             <div style={{ marginTop: 16 }}>
               <div style={{ fontWeight: 700, marginBottom: 6 }}>Tiebreaker: total points in the championship game</div>
@@ -346,7 +427,7 @@ export default function CfpBracketPage({ header, isAdmin, isMobile, label, bowlN
                   </div>
                   {open === r.docId && canView && (
                     <>
-                      <BracketView seeds={seeds} picks={r.picks || {}} results={results} label={label} bowlName={bowlName} />
+                      <BracketView seeds={seeds} picks={r.picks || {}} results={results} label={label} bowlName={bowlName} isMobile={isMobile} />
                       <div style={{ ...muted, marginTop: 8 }}>Tiebreaker guess: {r.tiebreaker}</div>
                     </>
                   )}
@@ -360,7 +441,7 @@ export default function CfpBracketPage({ header, isAdmin, isMobile, label, bowlN
   }
 
   return (
-    <div style={{ maxWidth: 720, margin: "0 auto", padding: isMobile ? 12 : 24 }}>
+    <div style={{ maxWidth: isMobile ? 720 : 1040, margin: "0 auto", padding: isMobile ? 12 : 24 }}>
       {header}
       {body}
     </div>

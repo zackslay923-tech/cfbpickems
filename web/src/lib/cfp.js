@@ -90,7 +90,11 @@ export function resultsFromEvents(events, seeds) {
     } else if (/Quarterfinal/i.test(head)) {
       slot = ["qf_a", "qf_b", "qf_c", "qf_d"].find((s) => names.includes(teamsFor(s, seeds)[0]));
     } else if (/Semifinal/i.test(head)) {
+      // Until teams are set, go by the 2026 hosting bowls: the Orange Bowl takes
+      // the 1/4 side and the Sugar Bowl the 2/3 side.
       if (names.length) slot = SIDE_A.includes(seedOf.get(names[0])) ? "sf_a" : "sf_b";
+      else if (/Orange Bowl/i.test(head)) slot = "sf_a";
+      else if (/Sugar Bowl/i.test(head)) slot = "sf_b";
     } else if (/Championship/i.test(head)) {
       slot = "final";
     }
@@ -101,6 +105,7 @@ export function resultsFromEvents(events, seeds) {
     games[slot] = {
       kickoffMs: Date.parse(ev.date),
       bowl: head,
+      city: [ev.competitions[0].venue?.address?.city, ev.competitions[0].venue?.address?.state].filter(Boolean).join(", "),
       state: status.completed ? "final" : status.state === "in" ? "live" : "pre",
       detail: status.shortDetail || "",
       scores,
