@@ -39,18 +39,18 @@ function TeamRow({ team, seed, label, selected, disabled, mark, score, onClick }
     <button
       type="button"
       onClick={onClick}
-      disabled={disabled || !team}
+      disabled={disabled}
       aria-pressed={selected}
       style={{
         display: "flex", alignItems: "center", gap: 7, width: "100%", height: 34, minHeight: 0, textAlign: "left",
         padding: "0 8px", border: 0, borderLeft: selected ? "4px solid #3b82f6" : "4px solid transparent", borderRadius: 0,
         background: selected ? "rgba(59,130,246,0.22)" : "transparent", color: "#eef2ff", opacity: 1,
-        cursor: disabled || !team ? "default" : "pointer",
+        cursor: disabled ? "default" : "pointer",
       }}
     >
       <span style={{ width: 22, height: 22, flexShrink: 0 }}>{team ? <TeamLogo school={team} size={22} /> : <span style={{ display: "block", width: 18, height: 18, margin: 2, borderRadius: 4, background: "#222c48" }} />}</span>
       <span style={{ width: 15, fontSize: 11, color: "#9aa4c7", textAlign: "right", flexShrink: 0 }}>{seed || ""}</span>
-      <span style={{ flex: 1, minWidth: 0, fontWeight: selected ? 800 : 600, fontSize: 12.5, lineHeight: 1.1, color: team ? "#eef2ff" : "#7d8ab8", overflow: "hidden" }}>{team ? label(team) : "TBD"}</span>
+      <span style={{ flex: 1, minWidth: 0, fontWeight: selected ? 800 : 600, fontSize: 12.5, lineHeight: 1.1, color: team ? "#eef2ff" : "#7d8ab8", fontStyle: team ? "normal" : "italic", overflow: "hidden" }}>{team ? label(team) : disabled ? "" : "Make a pick"}</span>
       {score != null && <span style={{ fontWeight: 800, fontSize: 13 }}>{score}</span>}
       {mark && <span aria-label={mark === "✓" ? "correct" : "wrong"} style={{ fontWeight: 800, color: mark === "✓" ? "#22c55e" : "#f0596b" }}>{mark}</span>}
       {!mark && selected && !disabled && <span aria-hidden="true" style={{ fontWeight: 800, color: "#8ab4ff" }}>✓</span>}
@@ -100,7 +100,7 @@ function BracketView({ seeds, picks, results, label, bowlName, onPick, isMobile 
                 disabled={!onPick}
                 mark={!onPick && selected && winner ? (winner === team ? "✓" : "✗") : null}
                 score={Number.isFinite(score) ? score : null}
-                onClick={() => onPick?.(slot, team)}
+                onClick={() => (team ? onPick?.(slot, team) : show(COLUMNS.findIndex((col) => col.round === round) - 1))}
               />
             );
           })}
