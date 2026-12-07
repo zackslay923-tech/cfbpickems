@@ -7329,8 +7329,8 @@ function MissingTab({ roster, loaded, notifiedNameKeys, notifiedPlayerIds, submi
     if (missingEmails.length === 0) { alert("No email addresses on file for anyone missing."); return; }
     if (deadlineLabel === "TBD") { alert("Couldn't determine this week's deadline yet (games haven't loaded). Try again in a moment."); return; }
     const subject = `CFB Pick 'Ems: ${isBowlWeek(year, week) ? "Bowl season" : `Week ${week}`} is officially open!`;
-    const bracketDue = bracketLockMs ? `, due ${new Intl.DateTimeFormat("en-US", { timeZone:"America/New_York", weekday:"short", month:"short", day:"numeric", hour:"numeric", minute:"2-digit" }).format(bracketLockMs)}` : "";
-    const bracketNote = isBowlWeek(year, week) ? `The Bowl Pick'em is $5. The CFP Bracket is a separate $5 buy-in with its own pot${bracketDue}. Play either one or both.\n\n` : "";
+    const bracketDue = bracketLockMs ? `Get your bracket in before ${new Intl.DateTimeFormat("en-US", { timeZone:"America/New_York", weekday:"short", month:"short", day:"numeric", hour:"numeric", minute:"2-digit" }).format(bracketLockMs)}.\n\n` : "";
+    const bracketNote = isBowlWeek(year, week) ? `${bracketDue}The Bowl Pick'em is $5. The CFP Bracket is a separate $5 buy-in with its own pot. Play either one or both.\n\n` : "";
     const body = `${isBowlWeek(year, week) ? "Bowl season" : `Week ${week}`} is here, and the CFB Pick 'Ems is officially open.\n\nhttps://cfbpickems.web.app\n\nGet your picks in before ${deadlineLabel}.\n\n${bracketNote}If you want to be opted out just reply "STOP".`;
     const url = `https://mail.google.com/mail/?view=cm&fs=1&tf=1&bcc=${encodeURIComponent(missingEmails.join(","))}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
     window.open(url, "_blank", "noopener,noreferrer");
